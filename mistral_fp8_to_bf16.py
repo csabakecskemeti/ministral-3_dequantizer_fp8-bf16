@@ -21,10 +21,16 @@ For Mistral format (consolidated.safetensors) - RECOMMENDED:
 
 EXAMPLE:
 --------
-    # Dequantize Ministral-3-3B-Instruct-2512 (FP8) to BF16
+    # Small model (single file): Ministral-3-3B-Instruct-2512 (FP8) to BF16
     python3 mistral_fp8_to_bf16.py \
         --input-fp8-hf-path /media/kecso/8t_nvme/mistralai.Ministral-3-3B-Instruct-2512 \
         --output-bf16-hf-path /media/kecso/8t_nvme/mistralai.Ministral-3-3B-Instruct-2512-BF16-Mistral \
+        --mistral-format
+
+    # Large model (split files): Mistral-Large-3-675B-Instruct-2512 (FP8) to BF16
+    python3 mistral_fp8_to_bf16.py \
+        --input-fp8-hf-path /media/kecso/8t_nvme/mistralai.Mistral-Large-3-675B-Instruct-2512 \
+        --output-bf16-hf-path /media/kecso/8t_nvme/mistralai.Mistral-Large-3-675B-Instruct-2512-BF16 \
         --mistral-format
 
     # Then convert to GGUF
@@ -40,10 +46,14 @@ NOTES:
 - The script automatically removes quantization config from params.json and config.json
 - FP8 tensors are identified by element_size == 1 byte
 - Dequantization formula: BF16_weight = FP8_weight * qscale_weight
+- Supports both single and split safetensors files (e.g., consolidated-00001-of-00272.safetensors)
+- For large models (>100B), split files are processed one-by-one to avoid memory issues
 """
 import os
 import json
 import shutil
+import glob
+import re
 from argparse import ArgumentParser
 from tqdm import tqdm
 
@@ -58,41 +68,47 @@ def dequantize_tensor(fp8_weight, scale):
     return fp8_weight.to(torch.bfloat16) * scale
 
 
-def main(fp8_path, bf16_path, use_mistral_format=False):
-    torch.set_default_dtype(torch.bfloat16)
-    os.makedirs(bf16_path, exist_ok=True)
+def find_safetensor_files(model_path, prefix):
+    """
+    Find safetensor files (single or split)
+    Returns: (is_split, list of file paths)
+    """
+    # Check for single file
+    single_file = os.path.join(model_path, f"{prefix}.safetensors")
+    if os.path.exists(single_file):
+        return False, [single_file]
 
-    # Determine which file to process
-    if use_mistral_format:
-        safetensor_file = os.path.join(fp8_path, "consolidated.safetensors")
-        output_file_name = "consolidated.safetensors"
-    else:
-        safetensor_file = os.path.join(fp8_path, "model.safetensors")
-        output_file_name = "model.safetensors"
+    # Check for split files (e.g., consolidated-00001-of-00272.safetensors)
+    pattern = os.path.join(model_path, f"{prefix}-*-of-*.safetensors")
+    split_files = sorted(glob.glob(pattern))
 
-    if not os.path.exists(safetensor_file):
-        print(f"Error: {safetensor_file} not found")
-        return
+    if split_files:
+        return True, split_files
 
-    print(f"Loading {safetensor_file}...")
-    state_dict = load_file(safetensor_file, device="cpu")
+    return False, []
 
+
+def process_tensors(state_dict, fp8_path):
+    """
+    Process a single state dict, dequantizing FP8 tensors
+    Returns: (new_state_dict, fp8_count)
+    """
     new_state_dict = {}
-    fp8_tensors_converted = 0
+    fp8_count = 0
 
-    print("Dequantizing FP8 tensors...")
-    for weight_name, weight in tqdm(state_dict.items()):
-        # Skip all quantization metadata tensors
-        skip_patterns = [
-            "activation_scale", "weight_scale_inv", "qscale_weight",
-            "qscale_act", "fake_quantizer"
-        ]
+    # Skip patterns for quantization metadata
+    skip_patterns = [
+        "activation_scale", "weight_scale_inv", "qscale_weight",
+        "qscale_act", "fake_quantizer"
+    ]
+
+    for weight_name, weight in state_dict.items():
+        # Skip quantization metadata tensors
         if any(pattern in weight_name for pattern in skip_patterns):
             continue
 
         # Check if this is an FP8 tensor (element_size == 1 byte)
         if weight.element_size() == 1:
-            # Try to find the scale (different naming for HF vs Mistral format)
             scale = None
 
             # For mistral format: replace .weight with .qscale_weight
@@ -110,7 +126,7 @@ def main(fp8_path, bf16_path, use_mistral_format=False):
             if scale is not None:
                 # Dequantize: FP8 * scale -> BF16
                 new_state_dict[weight_name] = dequantize_tensor(weight, scale)
-                fp8_tensors_converted += 1
+                fp8_count += 1
             else:
                 print(f"Warning: Missing scale for {weight_name}, keeping as-is")
                 new_state_dict[weight_name] = weight.to(torch.bfloat16)
@@ -118,12 +134,64 @@ def main(fp8_path, bf16_path, use_mistral_format=False):
             # Keep non-FP8 tensors as-is
             new_state_dict[weight_name] = weight
 
-    # Save dequantized model
-    print(f"Saving dequantized model to {bf16_path}...")
-    output_file = os.path.join(bf16_path, output_file_name)
-    save_file(new_state_dict, output_file)
+    return new_state_dict, fp8_count
 
-    print(f"Converted {fp8_tensors_converted} FP8 tensors to BF16")
+
+def main(fp8_path, bf16_path, use_mistral_format=False):
+    torch.set_default_dtype(torch.bfloat16)
+    os.makedirs(bf16_path, exist_ok=True)
+
+    # Determine file prefix
+    prefix = "consolidated" if use_mistral_format else "model"
+
+    # Find safetensor files (single or split)
+    is_split, safetensor_files = find_safetensor_files(fp8_path, prefix)
+
+    if not safetensor_files:
+        print(f"Error: No {prefix}.safetensors or {prefix}-*-of-*.safetensors files found in {fp8_path}")
+        return
+
+    if is_split:
+        print(f"Found {len(safetensor_files)} split safetensor files")
+    else:
+        print(f"Found single safetensor file: {os.path.basename(safetensor_files[0])}")
+
+    total_fp8_tensors = 0
+
+    # Process each file
+    for idx, safetensor_file in enumerate(safetensor_files, 1):
+        file_basename = os.path.basename(safetensor_file)
+        print(f"\n[{idx}/{len(safetensor_files)}] Processing {file_basename}...")
+
+        # Load file
+        state_dict = load_file(safetensor_file, device="cpu")
+
+        # Process tensors
+        print(f"  Dequantizing FP8 tensors...")
+        new_state_dict, fp8_count = process_tensors(state_dict, fp8_path)
+        total_fp8_tensors += fp8_count
+
+        # Save dequantized file with same naming
+        output_file = os.path.join(bf16_path, file_basename)
+        print(f"  Saving to {file_basename}...")
+        save_file(new_state_dict, output_file)
+        print(f"  Converted {fp8_count} FP8 tensors in this file")
+
+        # Clear memory
+        del state_dict, new_state_dict
+        torch.cuda.empty_cache() if torch.cuda.is_available() else None
+
+    print(f"\n{'='*60}")
+    print(f"Total FP8 tensors converted: {total_fp8_tensors}")
+    if total_fp8_tensors == 0:
+        print(f"\n⚠️  WARNING: No FP8 tensors were dequantized!")
+        print(f"This could mean:")
+        print(f"  1. The model uses dynamic/block quantization without per-tensor scales")
+        print(f"  2. The model is already dequantized (BF16)")
+        print(f"  3. Scales are stored in a different format")
+        print(f"\nTensors have been copied with dtype conversion only.")
+        print(f"The output may not work correctly with llama.cpp!")
+    print(f"{'='*60}")
 
     # Copy config files
     print("Copying config files...")
